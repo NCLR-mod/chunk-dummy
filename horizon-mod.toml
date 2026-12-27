@@ -1,0 +1,12 @@
+id = "chunk_dummy"
+name = "区块假人"
+version = "0.5.2"
+description = "使用 /player add 生成编号玩家皮肤假人，支持右键改名、/pt 短传送和 forceload 半径管理。"
+authors = ["NCLR community"]
+api = "0.2"
+side = "both"
+capabilities = ["registries"]
+wasm_memory_mib = 64
+
+[wasm]
+sha512 = "fcee97213ab4941cbaf1c29dcae6e82ba89985087b2d77d8290977b9c504dae0ed91b0b402b2b76d118fa10aca16231bf16090e74d8d8b6f2bac010ecd5bae24"
