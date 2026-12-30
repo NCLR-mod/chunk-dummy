@@ -1,7 +1,7 @@
 id = "chunk_dummy"
 name = "区块假人"
-version = "0.7.0"
-description = "使用 /player add 生成编号玩家皮肤假人，支持右键改名、/pt 短传送和 forceload 半径管理。0.7.0：增加自动攻击、原版钓鱼动作与定点挖掘；钓鱼需本体支持鱼漂更新。"
+version = "0.8.1"
+description = "使用 /player add 生成编号玩家皮肤假人，支持右键改名、/pt 短传送和 forceload 半径管理。支持自动攻击、原版钓鱼动作与定点挖掘；钓鱼需本体支持鱼漂更新。"
 authors = ["NCLR community"]
 api = "0.2"
 side = "both"
