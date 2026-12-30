@@ -1,7 +1,7 @@
 id = "chunk_dummy"
 name = "区块假人"
-version = "0.5.2"
-description = "使用 /player add 生成编号玩家皮肤假人，支持右键改名、/pt 短传送和 forceload 半径管理。"
+version = "0.7.0"
+description = "使用 /player add 生成编号玩家皮肤假人，支持右键改名、/pt 短传送和 forceload 半径管理。0.7.0：增加自动攻击、原版钓鱼动作与定点挖掘；钓鱼需本体支持鱼漂更新。"
 authors = ["NCLR community"]
 api = "0.2"
 side = "both"
@@ -9,4 +9,5 @@ capabilities = ["registries"]
 wasm_memory_mib = 64
 
 [wasm]
-sha512 = "fcee97213ab4941cbaf1c29dcae6e82ba89985087b2d77d8290977b9c504dae0ed91b0b402b2b76d118fa10aca16231bf16090e74d8d8b6f2bac010ecd5bae24"
+sha512 = "9cb1e0915644b2f233709ddfacbb37de81638c29d5fb9ac4a96bcc8d8a79c7e2e95ad7f3d6a8eb29f73c9ae865d4a31b90a2a8c6d908b027cbe93175b369f281"
+toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
