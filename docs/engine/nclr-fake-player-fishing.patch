@@ -1,0 +1,76 @@
+diff --git a/crates/horizon-client/src/game/network/lan_actions/tick.rs b/crates/horizon-client/src/game/network/lan_actions/tick.rs
+--- a/crates/horizon-client/src/game/network/lan_actions/tick.rs
++++ b/crates/horizon-client/src/game/network/lan_actions/tick.rs
+@@ -5,6 +5,24 @@
+     pub(in crate::game) fn tick_guests(&mut self) {
+         building_cache(self.lan.as_ref());
+         self.tick_guests_inner();
++        // Only explicitly opted-in hidden spawn anchors get automatic fishing.
++        // Do not run the rest of the connected player's simulation.
++        let anchors: Vec<u32> = self.lan.as_ref().map_or_else(Vec::new, |host| {
++            host.hub.guests.iter()
++                .filter(|g| g.spawn_anchor_active()
++                    && g.dimension == self.dim.id()
++                    && g.properties.iter().any(|p| p.name == "nclr:anchor_auto_fishing"
++                        && p.value == "v1" && p.signature.is_none())
++                    && host.play.get(&g.conn).is_some_and(|p| p.hook.is_some()))
++                .map(|g| g.conn)
++                .collect()
++        });
++        if !anchors.is_empty() {
++            self.refresh_hook_targets();
++            for conn in anchors {
++                let _ = self.as_guest(conn, |game| game.tick_anchor_fishing());
++            }
++        }
+         building_cache(None);
+         self.pickup_columns = None;
+     }
+diff --git a/crates/horizon-client/src/game/modding/native_command_reads.rs b/crates/horizon-client/src/game/modding/native_command_reads.rs
+--- a/crates/horizon-client/src/game/modding/native_command_reads.rs
++++ b/crates/horizon-client/src/game/modding/native_command_reads.rs
+@@ -75,11 +75,16 @@
+         if let Some(super::native_server::PlayerRead::Guest(guest)) = self.player_handle_read(player)
+             && guest.spawn_anchor_active()
+         {
+-            return Some(GameProfile::new(
+-                guest.uuid,
+-                guest.name.clone(),
+-                vec![ProfileProperty::new("nclr:spawn_anchor_active".into(), "hidden-v1".into(), None)],
+-            ));
++            let mut properties = vec![ProfileProperty::new(
++                "nclr:spawn_anchor_active".into(), "hidden-v1".into(), None)];
++            if guest.properties.iter().any(|p| p.name == "nclr:anchor_auto_fishing"
++                && p.value == "v1" && p.signature.is_none()) {
++                let cast = self.lan.as_ref().and_then(|host| host.play.get(&guest.conn))
++                    .is_some_and(|play| play.hook.is_some());
++                properties.push(ProfileProperty::new("nclr:anchor_fishing_state".into(),
++                    if cast { "cast" } else { "idle" }.into(), None));
++            }
++            return Some(GameProfile::new(guest.uuid, guest.name.clone(), properties));
+         }
+         let name = self.player_name(player)?;
+         let properties = self
+diff --git a/crates/horizon-client/src/game/items/fishing.rs b/crates/horizon-client/src/game/items/fishing.rs
+--- a/crates/horizon-client/src/game/items/fishing.rs
++++ b/crates/horizon-client/src/game/items/fishing.rs
+@@ -1063,6 +1063,19 @@
+         });
+     }
+     /// `FishingHook.tick`.
++    // Called only for an opted-in stationary fake player's own guest turn.
++    pub(in crate::game) fn tick_anchor_fishing(&mut self) {
++        let was_biting = self.hook.as_ref().is_some_and(|h| h.nibble > 0);
++        self.tick_fishing();
++        if !was_biting && self.hook.as_ref().is_some_and(|h| h.nibble > 0)
++            && let Some(rod) = self.held().cloned()
++            && self.is_rod(&rod)
++        {
++            // The vanilla reel-in applies catch loot, XP, hooks and rod wear.
++            self.use_fishing_rod(&rod);
++        }
++    }
++
+     pub(super) fn tick_fishing(&mut self) {
+         let Some(hook) = self.hook.extract() else {
+             return;

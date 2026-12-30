@@ -6,16 +6,26 @@ use mod_api::{
 };
 use std::collections::HashMap;
 use std::sync::Mutex;
+mod travel;
+mod behavior;
+use behavior::Mode;
+use travel::{Tracker, Step, at_destination};
 
-const MENU_ROWS: u8 = 1;
+const MENU_ROWS: u8 = 2;
 const MENU_SLOTS: usize = (MENU_ROWS as usize) * 9;
 const SPAWN_DISTANCE: f64 = 2.0;
 const CHUNK_REFRESH_TICKS: u32 = 200;
+const CHUNK_RETRY_TICKS: u32 = 20;
 const DUMMY_DESCRIPTION: &str = "区块假人（右键管理）";
 
 #[derive(Clone)]
 struct Dummy {
+    serial: u32,
     entity_id: u32,
+    body_uuid: Option<u128>,
+    spawn_anchor: Option<mod_api::PlayerRef>,
+    anchor_retry_cd: u32,
+    anchor_unsupported: bool,
     name: String,
     owner: u128,
     level: mod_api::LevelRef,
@@ -24,9 +34,16 @@ struct Dummy {
     yaw: f32,
     radius: i32,
     refresh_cd: u32,
+    applied_radius: i32,
     forced_chunks: Vec<[i32; 2]>,
     protected_chunks: Vec<[i32; 2]>,
     forced_initialized: bool,
+    behavior: behavior::Behavior,
+}
+
+struct PendingTeleport {
+    dummy: Dummy,
+    tracker: Tracker,
 }
 
 struct State {
@@ -34,6 +51,8 @@ struct State {
     dummies: Vec<Dummy>,
     menu_targets: HashMap<u128, u32>,
     renaming: HashMap<u128, u32>,
+    pending_teleports: HashMap<u128, PendingTeleport>,
+    pending_anchor_removals: Vec<mod_api::PlayerRef>,
 }
 
 impl Default for State {
@@ -43,6 +62,8 @@ impl Default for State {
             dummies: Vec::new(),
             menu_targets: HashMap::new(),
             renaming: HashMap::new(),
+            pending_teleports: HashMap::new(),
+            pending_anchor_removals: Vec::new(),
         }
     }
 }
@@ -168,20 +189,11 @@ fn pt_command(name: &str) -> String {
     format!("/pt {name}")
 }
 
-fn teleport_to_dummy(
-    host: &mut dyn ServerHost,
-    player: mod_api::PlayerRef,
-    dummy: &Dummy,
-) -> bool {
-    let entity = player.entity();
-    let dimension = dummy.level.dimension_id().to_string();
-    let same_dimension = player.level(host).is_some_and(|level| level == dummy.level);
-
-    if same_dimension {
-        entity.teleport_to(host, dummy.anchor_pos, None)
-    } else {
-        entity.teleport_to_level(host, &dimension, dummy.anchor_pos, None)
-    }
+// Resolve the target dimension afresh; a parked level is not evidence that
+// the player or the dummy disappeared.
+fn current_dummy_level(host: &dyn ServerHost, dummy: &Dummy) -> Option<mod_api::LevelRef> {
+    let level = host.level(dummy.level.dimension_id())?;
+    (level == dummy.level).then_some(level)
 }
 
 fn set_chunk_forced(
@@ -189,10 +201,82 @@ fn set_chunk_forced(
     level: mod_api::LevelRef,
     chunk: [i32; 2],
     forced: bool,
-) {
-    if let Some(chunk_ref) = level.chunk_ref(host, chunk) {
-        chunk_ref.set_forced(host, forced);
+) -> bool {
+    let Some(chunk_ref) = level.chunk_ref(host, chunk) else { return false; };
+    if chunk_ref.forced(host) != Some(forced) {
+        let _ = chunk_ref.set_forced(host, forced);
     }
+    chunk_ref.forced(host) == Some(forced)
+}
+
+fn try_teleport(host: &mut dyn ServerHost, player: mod_api::PlayerRef, dummy: &Dummy) {
+    // Refresh only tracked chunks; the engine opens a parked dimension
+    // when processing a cross-level teleport.
+    if dummy.forced_chunks.contains(&dummy.anchor_chunk) {
+        if let Some(level) = current_dummy_level(host, dummy) {
+            let _ = set_chunk_forced(host, level, dummy.anchor_chunk, true);
+        }
+    }
+    let entity = player.entity();
+    let dimension = dummy.level.dimension_id();
+    if player.level(host).is_some_and(|level| level.dimension_id() == dimension) {
+        let _ = entity.teleport_to(host, dummy.anchor_pos, None);
+    } else {
+        let _ = entity.teleport_to_level(host, dimension, dummy.anchor_pos, None);
+    }
+}
+
+fn queue_teleport(module: &ChunkDummy, host: &mut dyn ServerHost, player: mod_api::PlayerRef, dummy: &Dummy) {
+    let mut pending = PendingTeleport { dummy: dummy.clone(), tracker: Tracker::default() };
+    // Make the first request in the acting player's command/menu context.
+    try_teleport(host, player, dummy);
+    pending.tracker.sent();
+    module.state.lock().unwrap().pending_teleports.insert(player.uuid(), pending);
+}
+
+fn tick_teleports(module: &ChunkDummy, host: &mut dyn ServerHost) {
+    let mut pending = {
+        let mut state = module.state.lock().unwrap();
+        std::mem::take(&mut state.pending_teleports)
+    };
+    pending.retain(|uuid, trip| {
+        let active = module.state.lock().unwrap().dummies.iter()
+            .any(|d| d.serial == trip.dummy.serial && d.level.epoch() == trip.dummy.level.epoch());
+        if !active { return false; }
+        let player = host.player(*uuid);
+        let level = player.and_then(|p| p.level(host));
+        // Never make a delayed transfer into a different saved world.
+        if level.is_some_and(|l| l.epoch() != trip.dummy.level.epoch()) { return false; }
+        let arrived = player.zip(level).is_some_and(|(p, l)| {
+            p.entity().position(host).is_some_and(|pos|
+                at_destination(l.dimension_id() == trip.dummy.level.dimension_id(), pos, trip.dummy.anchor_pos))
+        });
+        match trip.tracker.tick(arrived, player.is_some() && level.is_some()) {
+            Step::Arrived => {
+                if let Some(p) = player {
+                    let _ = p.tell(host, Text::literal(format!("已传送到 {}。", trip.dummy.name)));
+                }
+                false
+            }
+            Step::Failed => {
+                if let Some(p) = player {
+                    let _ = p.tell(host, Text::literal(format!("传送到 {} 未完成：维度或区块暂不可用，请重试 /pt。", trip.dummy.name)));
+                }
+                false
+            }
+            Step::Retry => {
+                if let Some(p) = player {
+                    try_teleport(host, p, &trip.dummy);
+                    trip.tracker.sent();
+                }
+                true
+            }
+            Step::Wait => true,
+        }
+    });
+    let mut state = module.state.lock().unwrap();
+    // A newly requested trip always takes precedence over an older retry.
+    for (uuid, trip) in pending { state.pending_teleports.entry(uuid).or_insert(trip); }
 }
 
 fn release_chunks(host: &mut dyn ServerHost, dummy: &Dummy) {
@@ -203,7 +287,12 @@ fn release_chunks(host: &mut dyn ServerHost, dummy: &Dummy) {
     }
 }
 
-fn remove_dummy(host: &mut dyn ServerHost, dummy: &Dummy) {
+fn remove_dummy(module: &ChunkDummy, host: &mut dyn ServerHost, dummy: &Dummy) {
+    // Menu hooks may run while a guest's state is borrowed by the engine.
+    // Removal is retried only in the unborrowed global server tick.
+    if let Some(anchor) = dummy.spawn_anchor {
+        module.state.lock().unwrap().pending_anchor_removals.push(anchor);
+    }
     release_chunks(host, dummy);
     if let Some(entity) = host.entity(dummy.entity_id) {
         let _ = entity.discard(host);
@@ -221,45 +310,121 @@ fn desired_chunks(anchor: [i32; 2], radius: i32) -> Vec<[i32; 2]> {
     chunks
 }
 
+// Stable private identity separate from the display body and the owner's UUID.
+fn anchor_profile(dummy: &Dummy) -> mod_api::GameProfile {
+    let uuid = dummy.owner.rotate_left(31)
+        ^ 0x4e43_4c52_4344_414e_4348_4f52_0000_0000u128
+        ^ u128::from(dummy.serial);
+    mod_api::GameProfile::new(
+        uuid,
+        format!("cd_{:08x}", dummy.serial),
+        vec![mod_api::ProfileProperty::new("nclr:spawn_anchor".into(), "hidden-v1".into(), None),
+             mod_api::ProfileProperty::new("nclr:anchor_auto_fishing".into(), "v1".into(), None)],
+    )
+}
+
+fn anchor_acknowledged(host: &dyn ServerHost, anchor: mod_api::PlayerRef) -> bool {
+    anchor.profile(host).is_some_and(|p| p.properties.iter().any(|v|
+        v.name == "nclr:spawn_anchor_active" && v.value == "hidden-v1"))
+}
+
+fn tick_spawn_anchor(host: &mut dyn ServerHost, dummy: &mut Dummy) {
+    if dummy.anchor_unsupported {
+        if let Some(anchor) = dummy.spawn_anchor {
+            if anchor.is_fake(host) != Some(true) || anchor.remove_fake(host) {
+                dummy.spawn_anchor = None;
+            }
+        }
+        return;
+    }
+    dummy.anchor_retry_cd = dummy.anchor_retry_cd.saturating_sub(1);
+    if dummy.anchor_retry_cd != 0 { return; }
+    dummy.anchor_retry_cd = CHUNK_RETRY_TICKS;
+    if let Some(anchor) = dummy.spawn_anchor {
+        if anchor_acknowledged(host, anchor) || dummy.behavior.equipped { return; }
+        // An unavailable/dead anchor must be removed before a replacement is made.
+        if anchor.is_fake(host) == Some(true) && !anchor.remove_fake(host) { return; }
+        dummy.spawn_anchor = None;
+    }
+    if !dummy.forced_chunks.contains(&dummy.anchor_chunk) { return; }
+    let profile = anchor_profile(dummy);
+    let Some(anchor) = host.fake_player_shown(dummy.level, &profile, dummy.anchor_pos) else { return; };
+    // Older NCLR builds can make a visible fake but don't understand this flag.
+    // Do not leave a second body or claim the farm works on that engine.
+    if !anchor_acknowledged(host, anchor) {
+        if !anchor.remove_fake(host) { dummy.spawn_anchor = Some(anchor); }
+        dummy.anchor_unsupported = true;
+        if let Some(owner) = host.player(dummy.owner) {
+            let _ = owner.tell(host, Text::literal("本体未支持生存刷怪锚点，请升级 NCLR；区块加载仍然有效。"));
+        }
+        return;
+    }
+    dummy.spawn_anchor = Some(anchor);
+    if let Some(owner) = host.player(dummy.owner) {
+        let _ = owner.tell(host, Text::literal(format!("{} 已启用原版刷怪锚点。", dummy.name)));
+    }
+}
+
+fn tick_anchor_removals(module: &ChunkDummy, host: &mut dyn ServerHost) {
+    let mut queue = {
+        let mut state = module.state.lock().unwrap();
+        std::mem::take(&mut state.pending_anchor_removals)
+    };
+    queue.retain(|p| p.is_fake(host) == Some(true) && !p.remove_fake(host));
+    module.state.lock().unwrap().pending_anchor_removals.extend(queue);
+}
+
 fn tick_dummy(host: &mut dyn ServerHost, dummy: &mut Dummy) {
+    let Some(level) = current_dummy_level(host, dummy) else { return; };
+    dummy.level = level;
     dummy.refresh_cd = dummy.refresh_cd.saturating_sub(1);
 
-    if host.entity(dummy.entity_id).is_none() {
-        if let Some(new_id) = spawn_visual_body(
-            host,
-            dummy.level,
-            dummy.anchor_pos,
-            dummy.yaw,
-            dummy.owner,
-            &dummy.name,
-        ) {
-            dummy.entity_id = new_id;
-        }
-    }
-
     if !dummy.forced_initialized {
-        dummy.protected_chunks = dummy.level.forced_chunks(host).unwrap_or_default();
+        let Some(protected) = level.forced_chunks(host) else { return; };
+        dummy.protected_chunks = protected;
         dummy.forced_initialized = true;
     }
 
     let desired = desired_chunks(dummy.anchor_chunk, dummy.radius);
-    let changed = dummy.forced_chunks != desired;
-
+    let changed = dummy.applied_radius != dummy.radius;
+    // Do not mark an unavailable chunk as loaded, and do not spin up hundreds
+    // of failed calls every server tick. The next interval retries failures.
     if changed || dummy.refresh_cd == 0 {
-        if changed {
-            for chunk in &dummy.forced_chunks {
-                if !desired.contains(chunk) && !dummy.protected_chunks.contains(chunk) {
-                    set_chunk_forced(host, dummy.level, *chunk, false);
-                }
+        let mut confirmed = Vec::new();
+        for chunk in &dummy.forced_chunks {
+            if !desired.contains(chunk) && !dummy.protected_chunks.contains(chunk)
+                && !set_chunk_forced(host, level, *chunk, false) {
+                confirmed.push(*chunk);
             }
         }
-
         for chunk in &desired {
-            set_chunk_forced(host, dummy.level, *chunk, true);
+            if set_chunk_forced(host, level, *chunk, true) { confirmed.push(*chunk); }
         }
+        let ready = confirmed == desired;
+        dummy.forced_chunks = confirmed;
+        dummy.applied_radius = dummy.radius;
+        dummy.refresh_cd = if ready { CHUNK_REFRESH_TICKS } else { CHUNK_RETRY_TICKS };
+    }
 
-        dummy.forced_chunks = desired;
-        dummy.refresh_cd = CHUNK_REFRESH_TICKS;
+    // Host creation is safe here (global tick, including an open parked level).
+    tick_spawn_anchor(host, dummy);
+
+    // The host entity lookup and summon only see the level currently in place.
+    // Do not mistake a parked Nether/Overworld for a missing mannequin.
+    if !level.in_place(host) { return; }
+    let Some(anchor) = level.chunk_ref(host, dummy.anchor_chunk) else { return; };
+    if !anchor.loaded(host) { return; }
+    let current = host.entity(dummy.entity_id).filter(|e| e.level(host) == Some(level));
+    if current.is_some() { return; }
+    if let Some(uuid) = dummy.body_uuid {
+        if let Some(body) = level.entity_by_uuid(host, mod_api::EntityUuid(uuid)) {
+            dummy.entity_id = body.id();
+            return;
+        }
+    }
+    if let Some(new_id) = spawn_visual_body(host, level, dummy.anchor_pos, dummy.yaw, dummy.owner, &dummy.name) {
+        dummy.entity_id = new_id;
+        dummy.body_uuid = host.entity(new_id).and_then(|body| body.uuid(host));
     }
 }
 
@@ -297,7 +462,9 @@ fn build_menu_items(host: &mut dyn ServerHost, dummy: &Dummy) -> Vec<Option<Item
     items[0] = gui_icon(
         host,
         "respawn_anchor",
-        "区块常驻：原版 forceload".into(),
+        if dummy.anchor_unsupported { "区块常驻：需新版 NCLR 才能刷怪" }
+        else if dummy.spawn_anchor.is_some() { "区块常驻＋原版刷怪锚点" }
+        else { "区块常驻：等待刷怪锚点" }.into(),
         1,
     );
     items[1] = gui_icon(
@@ -323,6 +490,12 @@ fn build_menu_items(host: &mut dyn ServerHost, dummy: &Dummy) -> Vec<Option<Item
     );
     items[8] = gui_icon(host, "oak_door", "关闭界面".into(), 1);
 
+    items[9] = gui_icon(host, "clock", format!("待机｜当前：{}",dummy.behavior.mode.name()), 1);
+    items[10] = gui_icon(host, "iron_sword", "自动攻击（3 格内敌对生物）".into(), 1);
+    items[11] = gui_icon(host, "fishing_rod", "自动钓鱼（需要鱼竿及本体支持）".into(), 1);
+    items[12] = gui_icon(host, "iron_pickaxe", "自动挖掘（固定准星位置）".into(), 1);
+    items[13] = gui_icon(host, "chest", "交换手持工具（空手取回）".into(), 1);
+    items[14] = gui_icon(host, "compass", "设为玩家当前朝向；重新定位挖掘".into(), 1);
     items
 }
 
@@ -358,24 +531,35 @@ fn handle_add(
         .rotation(host)
         .unwrap_or([0.0, 0.0])[0];
 
-    let (name, next_seq) = {
+    let (name, serial) = {
         let mut state = module.state.lock().unwrap();
-        let name = default_name(state.next_seq, &state.dummies);
+        let serial = state.next_seq;
+        let name = default_name(serial, &state.dummies);
         state.next_seq = state.next_seq.saturating_add(1);
-        (name, state.next_seq)
+        (name, serial)
     };
-    let _ = next_seq;
 
     let spawn_pos = front_spawn_pos(pos, yaw);
     let facing = (yaw + 180.0).rem_euclid(360.0);
+    let anchor_chunk = chunk_of(spawn_pos);
+    let Some(protected_chunks) = level.forced_chunks(host) else {
+        return "目标区块状态暂不可读，请稍后重试。".to_owned();
+    };
+    if !set_chunk_forced(host, level, anchor_chunk, true) {
+        return "假人所在区块强加载失败，请稍后重试。".to_owned();
+    }
     let Some(entity_id) = spawn_visual_body(host, level, spawn_pos, facing, owner, &name) else {
+        if !protected_chunks.contains(&anchor_chunk) { let _ = set_chunk_forced(host, level, anchor_chunk, false); }
         return "假人实体生成失败，请查看日志。".to_owned();
     };
-
-    let protected_chunks = level.forced_chunks(host).unwrap_or_default();
-    let anchor_chunk = chunk_of(spawn_pos);
+    let body_uuid = host.entity(entity_id).and_then(|body| body.uuid(host));
     let dummy = Dummy {
+        serial,
         entity_id,
+        body_uuid,
+        spawn_anchor: None,
+        anchor_retry_cd: 0,
+        anchor_unsupported: false,
         name: name.clone(),
         owner,
         level,
@@ -384,9 +568,11 @@ fn handle_add(
         yaw: facing,
         radius: 2,
         refresh_cd: 0,
-        forced_chunks: Vec::new(),
+        applied_radius: -1,
+        forced_chunks: vec![anchor_chunk],
         protected_chunks,
         forced_initialized: true,
+        behavior: Default::default(),
     };
 
     {
@@ -398,7 +584,7 @@ fn handle_add(
     let _ = player.tell(
         host,
         Text::literal(format!(
-            "假人 {name} 已生成在面前。\n传送：{command}\n右键模型可调整半径、改名或直接传送。"
+            "假人 {name} 已生成在面前。\n传送：{command}\n右键模型可调整半径、改名或直接传送。\n等待引擎确认刷怪锚点（需要新版 NCLR）。"
         )),
     );
 
@@ -432,11 +618,8 @@ fn handle_pt(
         return format!("找不到名为 {name} 的假人。");
     };
 
-    if teleport_to_dummy(host, player, &dummy) {
-        format!("已传送到 {}。", dummy.name)
-    } else {
-        format!("传送到 {} 失败：目标维度或位置当前不可用。", dummy.name)
-    }
+    queue_teleport(module, host, player, &dummy);
+    format!("正在传送到 {}，等待服务器确认。", dummy.name)
 }
 
 fn handle_menu_click(
@@ -471,6 +654,9 @@ fn handle_menu_click(
             return;
         };
 
+        if matches!(slot, 1|2|4|6|9..=14) && state.dummies[index].owner != player_uuid {
+            return;
+        }
         match slot {
             0 => {
                 message =
@@ -497,6 +683,9 @@ fn handle_menu_click(
                 message = format!("{} 加载半径：{}", dummy.name, dummy.radius);
                 refresh_dummy = Some(dummy.clone());
             }
+            6 if state.dummies[index].behavior.equipped || state.dummies[index].behavior.gear.is_some() => {
+                message = "请先空手点击工具交换，取回假人的工具。".into();
+            }
             6 => {
                 let dummy = state.dummies.remove(index);
                 state.menu_targets.remove(&player_uuid);
@@ -516,28 +705,54 @@ fn handle_menu_click(
                 state.menu_targets.remove(&player_uuid);
                 close = true;
             }
+            9..=12 => {
+                let d = &mut state.dummies[index];
+                let mode = [Mode::Idle,Mode::Attack,Mode::Fish,Mode::Mine][slot-9];
+                if slot==12 && d.behavior.pitch.abs()<1.0 { d.behavior.pitch=15.0; }
+                behavior::set_mode(d,mode);
+                message = format!("{}：{}",d.name,mode.name());
+                refresh_dummy=Some(d.clone());
+            }
+            13 => {
+                let d=&mut state.dummies[index];
+                if d.spawn_anchor.is_some() && let Some(player)=host.player(player_uuid)
+                    && let Some(n)=player.selected_slot(host).filter(|n|*n<9)
+                    && let Some(inv)=player.inventory_slots(host) {
+                    let stack=inv.into_iter().find(|(i,_)|*i==n as u32).map(|(_,s)|s);
+                    if stack.as_ref().is_none_or(|s|behavior::allowed(host,s)) {
+                        d.behavior.gear=Some((n as u32,stack));
+                        message="将于下一刻交换工具，暂勿移动手中物品。退出世界前请取回工具。".into();
+                    } else {message="只接受单件剑、斧、镐、铲、锄或钓鱼竿。".into();}
+                } else {message="刷怪锚点尚未准备好。".into();}
+            }
+            14 => {
+                let d=&mut state.dummies[index];
+                if let Some([yaw,pitch])=host.player(player_uuid).and_then(|p|p.entity().rotation(host)) {
+                    d.yaw=yaw;d.behavior.pitch=pitch;
+                    let mode=d.behavior.mode;
+                    behavior::set_mode(d,mode);
+                    message="已更新朝向及挖掘目标。".into();
+                }
+            }
             _ => {}
         }
     }
 
     if let Some(dummy) = removed {
-        remove_dummy(host, &dummy);
+        remove_dummy(module, host, &dummy);
     }
 
+    if close { host.close_menu(event.uuid); }
     if let Some(player) = host.player(player_uuid) {
         if let Some(dummy) = teleport.as_ref() {
-            if !teleport_to_dummy(host, player, dummy) {
-                message = format!("传送到 {} 失败：目标维度或位置当前不可用。", dummy.name);
-            }
+            queue_teleport(module, host, player, dummy);
         }
         if !message.is_empty() {
             let _ = player.action_bar(host, Text::literal(message));
         }
     }
 
-    if close {
-        host.close_menu(event.uuid);
-    } else if let Some(dummy) = refresh_dummy {
+    if !close && let Some(dummy) = refresh_dummy {
         let items = build_menu_items(host, &dummy);
         let _ = host.menu_set_items(event.uuid, event.window, items);
     }
@@ -638,6 +853,7 @@ impl Hooks for ChunkDummy {
     ) {
         event.commands.push(Command::new("player add"));
         event.commands.push(Command::new("pt <name:text>"));
+        event.commands.push(Command::new("player aim <name:text>"));
     }
 
     fn run_mod_command(
@@ -653,6 +869,22 @@ impl Hooks for ChunkDummy {
                 _ => "请在游戏内以玩家身份执行 /pt。".to_owned(),
             };
             let _ = host.commands().feedback(Text::literal(message));
+            return Flow::Cancel;
+        }
+
+        if literals.len() == 2 && literals[0] == "player" && literals[1] == "aim" {
+            let message = (|| {
+                let CommandSource::Player { player, .. } = event.source else { return None };
+                let CommandArgumentValue::String(name) = event.command.argument("name")? else { return None };
+                let [yaw,pitch] = player.entity().rotation(host)?;
+                let mut state=self.state.lock().unwrap();
+                let d=state.dummies.iter_mut().find(|d|d.owner==player.uuid() && d.name.eq_ignore_ascii_case(name.trim()))?;
+                d.yaw=yaw;d.behavior.pitch=pitch;
+                let mode=d.behavior.mode;
+                behavior::set_mode(d,mode);
+                Some(format!("{} 已更新朝向。",d.name))
+            })().unwrap_or_else(||"用法：/player aim <自己的假人名称>。".into());
+            let _=host.commands().feedback(Text::literal(message));
             return Flow::Cancel;
         }
 
@@ -733,9 +965,14 @@ impl Hooks for ChunkDummy {
 
         for dummy in &mut dummies {
             tick_dummy(host, dummy);
+            behavior::tick(host,dummy);
         }
 
-        let mut state = self.state.lock().unwrap();
-        state.dummies = dummies;
+        {
+            let mut state = self.state.lock().unwrap();
+            state.dummies = dummies;
+        }
+        tick_anchor_removals(self, host);
+        tick_teleports(self, host);
     }
 }
